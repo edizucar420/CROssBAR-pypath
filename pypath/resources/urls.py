@@ -1786,10 +1786,12 @@ urls = {
             'main/versions/ISDB_%s.tsv.gz',
     },
     'vmh': {
-        'label': 'Virtual Metabolic Human: human and gut microbial '
-            'metabolism, linked to diseases and nutrition',
-        'api': 'https://www.vmh.life/api/public/%s',
-        'sparql': 'https://www.vmh.life/api/public/sparql',
+        'label': 'Virtual Metabolic Human (VMH) public API',
+        'api': 'https://www.vmh.life/api/public',
+        'openapi': 'https://www.vmh.life/api/docs/openapi.yaml',
+        'mim2gene': (
+            'https://ftp.ncbi.nlm.nih.gov/gene/DATA/mim2gene_medgen'
+        ),
     },
 }
 

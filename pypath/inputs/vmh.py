@@ -4,7 +4,7 @@
 #
 #  This file is part of the `pypath` python module
 #
-#  Copyright 2014-2023
+#  Copyright 2014-2026
 #  EMBL, EMBL-EBI, Uniklinik RWTH Aachen, Heidelberg University
 #
 #  Authors: see the file `README.rst`
@@ -18,87 +18,222 @@
 #
 
 """
-Virtual Metabolic Human (VMH, https://www.vmh.life/).
+Virtual Metabolic Human (VMH, https://www.vmh.life) input module.
 
-VMH is a manually curated resource of human and gut microbial metabolism,
-built around the Recon human reconstruction and the AGORA microbe
-reconstructions, and links metabolites and reactions to inherited
-metabolic diseases (IEMs), genes, microbes and nutrition.
+Provides VMH metabolites, reactions, reaction-metabolite and reaction-gene
+links, IEM biomarkers, gene-disease links, microbes, microbe-metabolite
+links and microbe body locations as generators of ``NamedTuple`` records.
+The records are kept close to the source: identifiers are passed through
+unchanged (only empty strings become ``None``); downstream adapters decide
+how to map and filter them.
 
-All data is retrieved from the public API at
-`https://www.vmh.life/api/public` (the former `https://www.vmh.life/_api`
-has been retired). Without an API key the API allows 100 requests per
-hour per IP address, hence the functions of this module rely on the calls
-which return whole tables:
+Data access
+-----------
+All calls go to ``https://www.vmh.life/api/public/<handler>`` (the legacy
+``https://www.vmh.life/_api/...`` endpoints are retired since the 2026
+redesign). The public API allows **100 requests per hour per IP across
+all endpoints**. This module therefore:
 
-    * the SPARQL endpoint (`/sparql`) for the metabolite, reaction,
-      disease, gene and microbe tables, one query per property, as the
-      endpoint times out on queries joining many properties;
-    * the paginated handlers (`/getBiomarkerHandler`,
-      `/getFermentationHandler`, `/getBodyLocationHandler`), up to 1000
-      records per page;
-    * the Recon3.1 COBRA JSON (`/getHumanReconstruction`) for the gene
-      rules of the human reactions.
+* uses bulk sources wherever possible: the SPARQL endpoint (one request
+  returns all ~25k reactions or ~7k metabolites), the Recon3.1 COBRA JSON
+  (``getHumanReconstruction``), and paginated handlers with the largest
+  allowed page size;
+* uses the per-record handlers (``getMetHandler``, ``getRxnHandler``,
+  ``getGeneHandler``) only when explicitly requested, since a full crawl
+  takes tens of hours at the anonymous rate limit;
+* sleeps until the rate-limit window resets when it receives HTTP 429;
+* relies on the pypath download cache, so repeated calls are free.
 
-The per record handlers (`/getMetHandler`, `/getRxnHandler`) return many
-more cross references, these are used only when a list of IDs is given.
-All responses are cached by `pypath.share.curl`, so repeated calls do not
-count against the rate limit.
-
-The functions yield named tuples and only clean and normalise the data,
-deciding which records and properties to use is left to the caller.
+An API key is optional. If the environment variable ``VMH_API_KEY`` is
+set, it is sent with the API calls; a ``public_unlimited`` key removes the
+hourly limit. Without it the module works the same way, only slower.
 """
 
-from typing import Generator, Iterable, Optional
+from __future__ import annotations
 
+from typing import Iterable, Iterator, NamedTuple
+
+import os
 import re
 import json
+import time
 import collections
+import urllib.parse
 
-import pypath.resources.urls as urls
-import pypath.share.curl as curl
-import pypath.share.session as session
+try:
 
-_logger = session.Logger(name = 'vmh_input')
-_log = _logger._log
+    # current upstream: pypath was renamed to `omnipath_resources`
+    import omnipath_resources.share.curl as curl
+    import omnipath_resources.share.session as session
+    import omnipath_resources.share.settings as settings
+    import omnipath_resources.resources.urls as urls
 
-# Cloudflare in front of VMH refuses requests without a user agent
-# (error 1010), pycurl sends none by default
-_REQ_HEADERS = (
-    'User-Agent: pypath',
-    'Accept: application/json',
-)
+except ImportError:
 
-_PAGE_SIZE = 1000
+    # released `pypath-omnipath` package
+    import pypath.share.curl as curl
+    import pypath.share.session as session
+    import pypath.share.settings as settings
+    import pypath.resources.urls as urls
 
-# body locations of the microbes as of 2026-12; the handler matches only
-# whole location names, hence the locations can not be listed by a query
-VMH_BODY_LOCATIONS = (
+_log = session.Logger(name = 'vmh_input')._log
+
+
+#
+# Record types
+#
+
+class VmhMetabolite(NamedTuple):
+    vmh_id: str
+    name: str | None
+    formula: str | None
+    charge: int | None
+    avg_mol_weight: float | None
+    monoisotopic_weight: float | None
+    inchikey: str | None
+    inchi: str | None
+    smiles: str | None
+    chebi: str | None
+    hmdb: str | None
+    kegg: str | None
+    pubchem: str | None
+    chembl: str | None
+    metanetx: str | None
+    bigg: str | None
+    drugbank: str | None
+    bindingdb: str | None
+    cas: str | None
+    rxcui: str | None
+    food_db: str | None
+    classyfire_kingdom: str | None
+    classyfire_superclass: str | None
+    classyfire_class: str | None
+    classyfire_subclass: str | None
+    classyfire_level5: str | None
+    synonyms: tuple[str, ...]
+    is_human: bool | None
+    is_microbe: bool | None
+
+
+class VmhReaction(NamedTuple):
+    vmh_id: str
+    name: str | None
+    formula: str | None
+    reversible: bool | None
+    subsystem: str | None
+    ec_numbers: tuple[str, ...]
+    rhea: str | None
+    kegg: str | None
+    metanetx: str | None
+    seed: str | None
+    mass_balanced: bool | None
+    is_human: bool | None
+    is_microbe: bool | None
+
+
+class VmhReactionMetabolite(NamedTuple):
+    reaction: str
+    metabolite: str
+    compartment: str
+    stoichiometry: float
+    role: str  # 'substrate' | 'product'
+
+
+class VmhReactionGene(NamedTuple):
+    reaction: str
+    entrez: str | None
+    gene_symbol: str | None
+    gpr_rule: str | None
+
+
+class VmhBiomarker(NamedTuple):
+    iem_code: str | None
+    disease_name: str | None
+    omim: str | None
+    orpha: str | None
+    gene_symbol: str | None
+    entrez: str | None
+    metabolite: str | None
+    hmdb: str | None
+    biomarker_name: str | None
+    biofluid: str | None
+    test_panel: str | None
+    age_neonatal: float | None
+    age_infancy: float | None
+    age_childhood: float | None
+    age_adolescence: float | None
+    age_adulthood: float | None
+    direction: str | None  # 'increased' | 'decreased' | 'variable'
+    treatable: str | None
+
+
+class VmhGeneDisease(NamedTuple):
+    entrez: str | None
+    gene_symbol: str | None
+    omim_gene: str | None
+    iem_code: str | None
+    disease_abbr: str | None
+    disease_name: str | None
+    omim: str | None
+    orphanet: str | None
+    mondo: str | None
+    icd10: str | None
+    inheritance: str | None
+
+
+class VmhMicrobe(NamedTuple):
+    vmh_id: str
+    organism: str
+    ncbi_taxid: str | None
+    species: str | None
+    genus: str | None
+    family: str | None
+    phylum: str | None
+    gram: str | None
+    oxygen_status: str | None
+    host: str | None
+
+
+class VmhMicrobeMetabolite(NamedTuple):
+    microbe: str
+    organism: str | None
+    ncbi_taxid: str | None
+    metabolite: str
+    metabolite_name: str | None
+    relation: str  # 'produces' | 'consumes'
+
+
+class VmhBodyLocation(NamedTuple):
+    microbe: str
+    organism: str | None
+    body_location: str
+    evidence_level: str | None
+    pmids: tuple[str, ...]
+    reference: str | None
+
+
+#
+# Low level access
+#
+
+_RATE_STATE = {'remaining': None, 'reset': None}
+
+_SPARQL_PREFIX = 'https://vmh.life/ontology#'
+
+#: Body locations queried by default in ``vmh_body_locations``. The API has
+#: no call listing the locations: these are the names found by trial to have
+#: data (December 2026), so the list might be incomplete.
+BODY_LOCATIONS = (
     'Large Intestine',
-    'Small intestine',
+    'Small Intestine',
     'Stomach',
     'Oral',
-    'Skin',
     'Urogenital tract',
+    'Skin',
 )
 
-# compartment codes in the reaction formulas: the ones of Recon3.1 and the
-# periplasm of the microbe reconstructions
-VMH_COMPARTMENTS = {
-    'c': 'Cytosol',
-    'e': 'Extracellular',
-    'g': 'Golgi Apparatus',
-    'i': 'Intermembrane space, mitochondrion',
-    'l': 'Lysosome',
-    'm': 'Mitochondria',
-    'n': 'Nucleus',
-    'p': 'Periplasm',
-    'r': 'Endoplasmic Reticulum',
-    'x': 'Peroxisome',
-}
-
-# age bands of the biomarker reference values, in the order of the fields
-_BIOMARKER_AGES = (
+#: Age bands of the biomarker scores, as in the API's field names.
+_AGE_BANDS = (
     'neonatal',
     'infancy',
     'childhood',
@@ -106,487 +241,371 @@ _BIOMARKER_AGES = (
     'adulthood',
 )
 
-_FORMULA_ARROW = re.compile(r'\s*(?:<=>|->|<-)\s*')
-_FORMULA_ITEM = re.compile(
-    r'^(?:\(?(?P<coeff>[0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)\)?\s+)?'
-    r'(?P<met>\S+)\[(?P<comp>[A-Za-z0-9]+)\]$'
-)
-_EC_NUMBER = re.compile(r'\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-)')
-_HMDB = re.compile(r'^HMDB0*(\d+)$', re.IGNORECASE)
-_PMID = re.compile(r'PMID:?\s*(\d+)', re.IGNORECASE)
-_GPR_TOKEN = re.compile(r'[()\s]+|\band\b|\bor\b')
-_NULLS = {'', 'nan', 'none', 'null', 'n/a', 'na', '-'}
+_FERMENTATION_RELATION = {
+    'Fermentation': 'produces',
+    'Carbon sources': 'consumes',
+}
 
 
-VmhMetabolite = collections.namedtuple(
-    'VmhMetabolite',
-    (
-        'vmh_id',
-        'name',
-        'formula',
-        'charge',
-        'avg_mol_weight',
-        'monoisotopic_weight',
-        'inchikey',
-        'inchi',
-        'smiles',
-        'chebi',
-        'hmdb',
-        'kegg',
-        'pubchem',
-        'chembl',
-        'metanetx',
-        'bigg',
-        'drugbank',
-        'food_db',
-        'classyfire_kingdom',
-        'classyfire_superclass',
-        'classyfire_class',
-        'classyfire_subclass',
-        'synonyms',
-        'is_human',
-        'is_microbe',
-    ),
-)
-VmhMetabolite.__new__.__defaults__ = (None,) * len(VmhMetabolite._fields)
+def _url(key: str) -> str:
+
+    return urls.urls['vmh'][key]
 
 
-VmhReaction = collections.namedtuple(
-    'VmhReaction',
-    (
-        'vmh_id',
-        'name',
-        'formula',
-        'reversible',
-        'subsystem',
-        'ec_numbers',
-        'rhea',
-        'kegg',
-        'metanetx',
-        'seed',
-        'mass_balanced',
-        'is_human',
-        'is_microbe',
-    ),
-)
-VmhReaction.__new__.__defaults__ = (None,) * len(VmhReaction._fields)
+def _headers() -> list[str]:
+
+    # VMH sits behind Cloudflare, which answers 403 to pycurl's default
+    # User-Agent; send pypath's standard browser-like User-Agent. The
+    # setting is empty in `omnipath_resources` 0.17.0.
+    return [settings.get('user_agent') or 'User-Agent: Mozilla/5.0']
 
 
-VmhReactionMetabolite = collections.namedtuple(
-    'VmhReactionMetabolite',
-    (
-        'reaction',
-        'metabolite',
-        'compartment',
-        'stoichiometry',
-        'role',
-    ),
-)
-
-
-VmhReactionGene = collections.namedtuple(
-    'VmhReactionGene',
-    (
-        'reaction',
-        'entrez',
-        'gene_symbol',
-        'gpr_rule',
-    ),
-)
-
-
-VmhBiomarker = collections.namedtuple(
-    'VmhBiomarker',
-    (
-        'iem_code',
-        'disease_name',
-        'omim',
-        'orphanet',
-        'gene_symbol',
-        'entrez',
-        'metabolite',
-        'hmdb',
-        'biomarker_name',
-        'biofluid',
-        'test_panel',
-        'age_neonatal',
-        'age_infancy',
-        'age_childhood',
-        'age_adolescence',
-        'age_adulthood',
-        'direction',
-        'treatable',
-    ),
-)
-
-
-VmhGeneDisease = collections.namedtuple(
-    'VmhGeneDisease',
-    (
-        'entrez',
-        'gene_symbol',
-        'omim_gene',
-        'iem_code',
-        'disease_abbr',
-        'disease_name',
-        'omim_disease',
-        'orphanet',
-        'mondo',
-        'disease_type',
-    ),
-)
-
-
-VmhMicrobe = collections.namedtuple(
-    'VmhMicrobe',
-    (
-        'organism',
-        'ncbi_taxid',
-        'kingdom',
-        'phylum',
-        'taxonomic_class',
-        'family',
-        'genus',
-        'species',
-        'gram',
-        'oxygen_status',
-    ),
-)
-
-
-VmhMicrobeMetabolite = collections.namedtuple(
-    'VmhMicrobeMetabolite',
-    (
-        'microbe',
-        'organism',
-        'ncbi_taxid',
-        'metabolite',
-        'metabolite_name',
-        'relation',
-    ),
-)
-
-
-VmhBodyLocation = collections.namedtuple(
-    'VmhBodyLocation',
-    (
-        'microbe',
-        'organism',
-        'body_location',
-        'evidence',
-        'pmids',
-        'references',
-    ),
-)
-
-
-# ----------------------------------------------------------------------------
-# Value normalisation
-# ----------------------------------------------------------------------------
-
-def _str(value) -> Optional[str]:
+def _api_headers() -> list[str]:
     """
-    A stripped string, `None` for missing values and placeholders.
+    Headers of the API calls, with the API key if ``VMH_API_KEY`` is set.
+
+    Only for requests to the VMH API: the key must not be sent to others.
     """
 
-    if value is None:
+    key = os.environ.get('VMH_API_KEY', '').strip()
 
-        return None
-
-    value = str(value).strip()
-
-    return None if value.lower() in _NULLS else value
+    return _headers() + ([f'x-api-key: {key}'] if key else [])
 
 
-def _int(value) -> Optional[int]:
+def _read_rate_headers(resp_headers: Iterable) -> None:
 
-    value = _str(value)
+    for h in resp_headers or ():
 
-    try:
+        h = h.decode('utf-8', 'replace') if isinstance(h, bytes) else h
+        name, _, value = h.partition(':')
+        name = name.strip().lower()
 
-        return None if value is None else int(float(value))
+        if name == 'x-ratelimit-remaining':
 
-    except ValueError:
+            _RATE_STATE['remaining'] = int(value.strip())
 
-        return None
+        elif name == 'x-ratelimit-reset':
 
-
-def _float(value) -> Optional[float]:
-
-    value = _str(value)
-
-    try:
-
-        return None if value is None else float(value)
-
-    except ValueError:
-
-        return None
+            _RATE_STATE['reset'] = int(value.strip())
 
 
-def _bool(value) -> Optional[bool]:
+def _wait_for_reset(max_wait: int = 3700) -> None:
 
-    value = _str(value)
-
-    if value is None:
-
-        return None
-
-    return value.lower() in {'1', 'true', 'yes', 't', 'y'}
+    reset = _RATE_STATE['reset']
+    wait = (reset - time.time() + 5) if reset else 60
+    wait = min(max(wait, 5), max_wait)
+    _log(f'VMH rate limit reached; sleeping {wait:.0f} s.')
+    time.sleep(wait)
 
 
-def _hmdb(value) -> Optional[str]:
+def _get(
+        endpoint: str,
+        params: dict | None = None,
+        retries: int = 3,
+        allow_404: bool = False,
+        **kwargs,
+    ) -> dict | list | str | None:
     """
-    HMDB ID in the current, 7 digit format (`HMDB00159` -> `HMDB0000159`).
+    GET ``<api_public>/<endpoint>?<params>`` with rate-limit handling.
+
+    Returns the decoded JSON (or the raw text if ``kwargs['raw']``), or
+    ``None`` for a 404 when ``allow_404`` is set.
     """
 
-    value = _str(value)
+    raw = kwargs.pop('raw', False)
+    params = {k: v for k, v in (params or {}).items() if v is not None}
+    url = f'{_url("api")}/{endpoint}'
 
-    if value is None:
+    if params:
 
-        return None
+        url = f'{url}?{urllib.parse.urlencode(params)}'
 
-    match = _HMDB.match(value)
+    for attempt in range(retries + 1):
 
-    return 'HMDB%07u' % int(match.group(1)) if match else value
-
-
-def _chebi(value) -> Optional[str]:
-    """
-    ChEBI ID as a CURIE (`4167` -> `CHEBI:4167`).
-    """
-
-    value = _str(value)
-
-    if value is None:
-
-        return None
-
-    value = value.upper().replace('CHEBI:', '')
-
-    return 'CHEBI:%s' % value if value.isdigit() else None
-
-
-def _omim(value) -> Optional[str]:
-    """
-    Bare OMIM number, also from OMIM URLs.
-    """
-
-    value = _str(value)
-
-    if value is None:
-
-        return None
-
-    match = re.search(r'(\d{6})', value)
-
-    return match.group(1) if match else None
-
-
-def _ec_numbers(value) -> tuple:
-
-    value = _str(value)
-
-    return tuple(sorted(set(_EC_NUMBER.findall(value)))) if value else ()
-
-
-def _split(value, sep = r'\s*[,;|]\s*') -> tuple:
-
-    value = _str(value)
-
-    return (
-        tuple(item for item in re.split(sep, value) if _str(item))
-            if value else
-        ()
-    )
-
-
-# ----------------------------------------------------------------------------
-# API access
-# ----------------------------------------------------------------------------
-
-def _vmh_get(handler: str, **params) -> Optional[dict]:
-    """
-    Calls one handler of the VMH public API.
-
-    Args
-        handler: Name of the handler, e.g. `getMetHandler`.
-        params: Query parameters.
-
-    Returns
-        The decoded JSON response, `None` if the download failed, e.g.
-        because the record does not exist (HTTP 404) or the rate limit has
-        been exceeded (HTTP 429).
-    """
-
-    c = curl.Curl(
-        urls.urls['vmh']['api'] % handler,
-        get = {key: str(val) for key, val in params.items()},
-        req_headers = list(_REQ_HEADERS),
-        silent = True,
-        large = False,
-    )
-
-    if c.result is None:
-
-        _log(
-            'Failed to retrieve `%s` with parameters `%s` (HTTP %s). '
-            'Note: without an API key VMH allows 100 requests per hour.' % (
-                handler,
-                params,
-                c.status,
-            )
+        c = curl.Curl(
+            url,
+            req_headers = _api_headers(),
+            silent = True,
+            large = False,
+            retries = 1,
+            **kwargs,
         )
+        _RATE_STATE['reset'] = None
+        _read_rate_headers(getattr(c, 'resp_headers', None))
 
-        return None
+        if c.status == 429:
 
-    data = json.loads(c.result)
+            if attempt < retries:
 
-    if isinstance(data, dict) and 'error' in data:
+                _wait_for_reset()
 
-        _log('VMH `%s` returned an error: `%s`.' % (handler, data['error']))
+            continue
 
-        return None
+        if c.status == 404 and allow_404:
 
-    return data
+            return None
+
+        if c.result is None:
+
+            _log(f'VMH request failed (status {c.status}): {url}')
+
+            if attempt < retries:
+
+                time.sleep(5 * (attempt + 1))
+                continue
+
+            raise RuntimeError(
+                f'VMH request failed (HTTP {c.status}): {url}'
+            )
+
+        result = c.result
+
+        if isinstance(result, bytes):
+
+            result = result.decode('utf-8')
+
+        return result if raw else json.loads(result)
+
+    raise RuntimeError(f'VMH rate limit still exceeded after waiting: {url}')
 
 
-def _vmh_paginated(
-        handler: str,
-        **params,
-    ) -> Generator[dict, None, None]:
+def _paginate(
+        endpoint: str,
+        params: dict,
+        list_key: str = 'results',
+        page_size: int = 1000,
+        page_size_param: str = 'page_size',
+        total_key: str = 'count',
+        max_pages: int | None = None,
+    ) -> Iterator[dict]:
     """
-    All records of a paginated handler (the ones responding with `count`,
-    `page`, `page_size` and `results`).
-
-    Raises
-        RuntimeError: If any of the pages could not be retrieved, so an
-            incomplete table is never returned silently.
+    Iterate over all rows of a paginated VMH handler.
     """
 
     page = 1
 
     while True:
 
-        data = _vmh_get(handler, page = page, page_size = _PAGE_SIZE, **params)
+        data = _get(
+            endpoint,
+            {**params, 'page': page, page_size_param: page_size},
+        )
+        rows = data.get(list_key) or []
 
-        if data is None:
+        yield from rows
 
-            raise RuntimeError(
-                'Failed to retrieve page %u of VMH `%s` (parameters: %s).' % (
-                    page,
-                    handler,
-                    params,
-                )
-            )
+        total = data.get(total_key) or 0
 
-        results = data.get('results') or []
-
-        yield from results
-
-        page_size = data.get('page_size') or _PAGE_SIZE
-
-        if not results or page * page_size >= (data.get('count') or 0):
+        if (
+            not rows or
+            page * page_size >= total or
+            (max_pages and page >= max_pages)
+        ):
 
             break
 
         page += 1
 
 
-def _vmh_sparql(query: str) -> list[dict]:
+def _sparql(query: str) -> list[dict]:
     """
-    Runs a SPARQL SELECT query on the VMH endpoint.
+    Run a SPARQL SELECT query; returns rows as dicts of plain strings.
 
-    The `vmh:`, `rdf:`, `rdfs:`, `xsd:` and `skos:` prefixes are declared
-    by the endpoint. The JSON format is used: in the TSV and CSV output the
-    unbound variables are left out, which shifts the columns.
-
-    Returns
-        A list of dicts with the values of the variables, unbound
-        variables are missing from the dicts.
+    Uses the JSON result format: the endpoint's CSV/TSV output writes each
+    row's values in a varying column order under a single header, so the
+    columns cannot be trusted.
     """
 
-    c = curl.Curl(
-        urls.urls['vmh']['sparql'],
-        get = {'query': query, 'format': 'json'},
-        req_headers = list(_REQ_HEADERS),
-        silent = True,
-        large = False,
-        slow = True,
+    data = _get(
+        'sparql',
+        {'query': query, 'format': 'json'},
     )
 
-    if c.result is None:
-
-        msg = 'VMH SPARQL query failed (HTTP %s): `%s`' % (c.status, query)
-        _log(msg)
-        raise RuntimeError(msg)
-
-    data = json.loads(c.result)
-
     return [
-        {var: binding['value'] for var, binding in row.items()}
-        for row in data['results']['bindings']
+        {var: cell.get('value') for var, cell in binding.items()}
+        for binding in data.get('results', {}).get('bindings', ())
     ]
 
 
-def _vmh_sparql_table(cls: str, properties: dict) -> dict:
+def _sparql_properties(
+        cls: str,
+        props: dict[str, str],
+    ) -> dict[str, dict[str, str]]:
     """
-    Properties of all instances of a class, one SPARQL query per property.
+    All values of selected properties for every entity of a SPARQL class.
 
-    The endpoint evaluates the queries in memory and times out on the ones
-    joining more than a few properties over the larger classes, while
-    single property queries take a few seconds. The rows of the endpoint
-    are often duplicated, these are merged here.
-
-    Args
-        cls: Name of the class in the `vmh:` namespace, e.g. `Reaction`.
-        properties: Field names mapped to properties, e.g.
-            `{'name': 'rdfs:label', 'ec': 'vmh:ecNumber'}`.
-
-    Returns
-        Dict of dicts: subject URIs mapped to field names, mapped to the
-        set of values of the field.
+    One request: ``VALUES`` binds the predicates, ``DISTINCT`` removes the
+    duplicate triples the endpoint materialises. Returns a dict keyed by
+    VMH abbreviation, mapping our field names to values.
     """
 
-    table = collections.defaultdict(lambda: collections.defaultdict(set))
-
-    for field, prop in properties.items():
-
-        query = 'SELECT ?s ?v WHERE { ?s a vmh:%s ; %s ?v . }' % (cls, prop)
-
-        for row in _vmh_sparql(query):
-
-            value = _str(row.get('v'))
-
-            if value is not None:
-
-                table[row['s']][field].add(value)
-
-    _log(
-        'Retrieved %u `%s` records from the VMH SPARQL endpoint.' % (
-            len(table),
-            cls,
-        )
+    values = ' '.join(props.values())
+    query = (
+        f'SELECT DISTINCT ?abbr ?p ?o WHERE {{ ?s a vmh:{cls} ; '
+        f'vmh:abbreviation ?abbr ; ?p ?o . VALUES ?p {{ {values} }} }}'
     )
+    by_uri = {
+        (
+            p.replace('rdfs:', 'http://www.w3.org/2000/01/rdf-schema#')
+            .replace('vmh:', _SPARQL_PREFIX)
+        ): field
+        for field, p in props.items()
+    }
+    result = {}
 
-    return table
+    for row in _sparql(query):
+
+        field = by_uri.get(row['p'])
+
+        if field:
+
+            result.setdefault(row['abbr'], {})[field] = row['o']
+
+    return result
 
 
-def _one(values: Optional[set]) -> Optional[str]:
+def _sparql_table(
+        cls: str,
+        props: dict[str, str],
+    ) -> dict[str, dict[str, list[str]]]:
     """
-    One value from the set of values of a field: properties are single
-    valued in VMH, if a few have more values, the first in order is used.
+    Properties of all entities of a class, with one request per property.
+
+    For classes where the abbreviation is not a safe key or a single
+    query over all properties is too heavy for the endpoint (HTTP 504).
+    Returns a dict keyed by subject URI, mapping our field names to lists
+    of values.
     """
 
-    return sorted(values)[0] if values else None
+    table = collections.defaultdict(dict)
+
+    for field, prop in props.items():
+
+        query = (
+            f'SELECT DISTINCT ?s ?o WHERE {{ ?s a vmh:{cls} ; {prop} ?o }}'
+        )
+
+        for row in _sparql(query):
+
+            value = _str(row.get('o'))
+            values = table[row['s']].setdefault(field, [])
+
+            if value is not None and value not in values:
+
+                values.append(value)
+
+    return dict(table)
 
 
-# ----------------------------------------------------------------------------
+def _none(value):
+
+    if value is None:
+
+        return None
+
+    if isinstance(value, str):
+
+        value = value.strip()
+
+        if value in ('', 'None', 'null', 'NULL', 'NaN'):
+
+            return None
+
+    return value
+
+
+def _str(value) -> str | None:
+
+    value = _none(value)
+
+    return None if value is None else str(value)
+
+
+def _int(value) -> int | None:
+
+    value = _none(value)
+
+    try:
+
+        return None if value is None else int(float(value))
+
+    except (TypeError, ValueError):
+
+        return None
+
+
+def _float(value) -> float | None:
+
+    value = _none(value)
+
+    try:
+
+        return None if value is None else float(value)
+
+    except (TypeError, ValueError):
+
+        return None
+
+
+def _bool(value) -> bool | None:
+
+    value = _none(value)
+
+    if value is None:
+
+        return None
+
+    if isinstance(value, str):
+
+        return value.lower() in ('1', 'true', 'yes')
+
+    return bool(value)
+
+
+_EC_NUMBER = re.compile(
+    r'(?<![\w.])\d+\.(?:\d+|-)\.(?:\d+|-)\.(?:n?\d+|-)(?![\w.])'
+)
+
+
+def _ec_numbers(value) -> tuple[str, ...]:
+    """
+    EC numbers in a free-text field, in order, without duplicates.
+
+    VMH writes them in many ways: ``2.7.1.1, 2.7.1.2``, ``EC:1.1.1.35;
+    EC:1.1.1.211``, ``3.6.3.44 or 3.6.3.1``. The same field holds TCDB
+    numbers of transporters (``TCDB:2.A.29.8.3``), these are not included.
+    """
+
+    return tuple(dict.fromkeys(_EC_NUMBER.findall(_str(value) or '')))
+
+
+def _split(value, sep: str = ',') -> tuple[str, ...]:
+
+    value = _none(value)
+
+    if value is None:
+
+        return ()
+
+    return tuple(x.strip() for x in str(value).split(sep) if x.strip())
+
+
+def _warn_crawl(n: int, what: str) -> None:
+
+    if n > 90 and not os.environ.get('VMH_API_KEY', '').strip():
+
+        _log(
+            f'VMH: fetching {n} {what} one by one; at the limit of 100 '
+            f'requests/hour this takes about {n / 100:.1f} hours '
+            '(cached records are not re-downloaded).'
+        )
+
+
+#
 # Metabolites
-# ----------------------------------------------------------------------------
+#
 
-_METABOLITE_PROPERTIES = {
-    'vmh_id': 'vmh:abbreviation',
+_MET_SPARQL = {
     'name': 'rdfs:label',
     'formula': 'vmh:chargedFormula',
     'charge': 'vmh:charge',
@@ -602,405 +621,457 @@ _METABOLITE_PROPERTIES = {
 }
 
 
-def _vmh_metabolite_from_record(rec: dict) -> VmhMetabolite:
-    """
-    Metabolite from a `/getMetHandler` record.
-    """
+def _metabolite_from_handler(d: dict) -> VmhMetabolite:
 
     return VmhMetabolite(
-        vmh_id = _str(rec.get('abbreviation')),
-        name = _str(rec.get('fullName')),
-        formula = _str(rec.get('chargedFormula')),
-        charge = _int(rec.get('charge')),
-        avg_mol_weight = _float(rec.get('avgmolweight')),
-        monoisotopic_weight = _float(rec.get('monoisotopicweight')),
-        inchikey = _str(rec.get('inchiKey')),
-        inchi = _str(rec.get('inchiString')),
-        smiles = _str(rec.get('smile')),
-        chebi = _chebi(rec.get('cheBlId')),
-        hmdb = _hmdb(rec.get('hmdb')),
-        kegg = _str(rec.get('keggId')),
-        pubchem = _str(rec.get('pubChemId')),
-        chembl = (
-            'CHEMBL%s' % chembl.upper().replace('CHEMBL', '')
-                if (chembl := _str(rec.get('chembl'))) else
-            None
-        ),
-        metanetx = _str(rec.get('metanetx')),
-        bigg = _str(rec.get('biggId')),
-        drugbank = _str(rec.get('drugbank')),
-        food_db = _str(rec.get('food_db')),
-        classyfire_kingdom = _str(rec.get('classyFire_Kingdom')),
-        classyfire_superclass = _str(rec.get('classyFire_Superclass')),
-        classyfire_class = _str(rec.get('classyFire_Class')),
-        classyfire_subclass = _str(rec.get('classyFire_Subclass')),
-        synonyms = _split(rec.get('synonyms'), sep = r'\s*\*\*\*\s*'),
-        is_human = _bool(rec.get('isHuman')),
-        is_microbe = _bool(rec.get('isMicrobe')),
+        vmh_id = d['abbreviation'],
+        name = _str(d.get('fullName')),
+        formula = _str(d.get('chargedFormula')),
+        charge = _int(d.get('charge')),
+        avg_mol_weight = _float(d.get('avgmolweight')),
+        monoisotopic_weight = _float(d.get('monoisotopicweight')),
+        inchikey = _str(d.get('inchiKey')),
+        inchi = _str(d.get('inchiString')),
+        smiles = _str(d.get('smile')),
+        chebi = _str(d.get('cheBlId')),
+        hmdb = _str(d.get('hmdb')),
+        kegg = _str(d.get('keggId')),
+        pubchem = _str(d.get('pubChemId')),
+        chembl = _str(d.get('chembl')),
+        metanetx = _str(d.get('metanetx')),
+        bigg = _str(d.get('biggId')),
+        drugbank = _str(d.get('drugbank')),
+        bindingdb = _str(d.get('bindingdb')),
+        cas = _str(d.get('casRegistry')),
+        # RxNav is the browser of RxNorm, its ID is the RxCUI
+        rxcui = _str(d.get('rxnav')),
+        food_db = _str(d.get('food_db')),
+        classyfire_kingdom = _str(d.get('classyFire_Kingdom')),
+        classyfire_superclass = _str(d.get('classyFire_Superclass')),
+        classyfire_class = _str(d.get('classyFire_Class')),
+        classyfire_subclass = _str(d.get('classyFire_Subclass')),
+        classyfire_level5 = _str(d.get('classyFire_Level5')),
+        synonyms = _split(d.get('synonyms'), sep = '***'),
+        is_human = _bool(d.get('isHuman')),
+        is_microbe = _bool(d.get('isMicrobe')),
     )
 
 
 def vmh_metabolites(
-        ids: Optional[Iterable[str]] = None,
-    ) -> Generator[VmhMetabolite, None, None]:
+        ids: Iterable[str] | None = None,
+        details: bool = False,
+    ) -> Iterator[VmhMetabolite]:
     """
-    Metabolites from VMH.
+    VMH metabolites.
 
-    Without `ids`, all metabolites (about 7,000) are retrieved from the
-    SPARQL endpoint, in a dozen requests. The endpoint does not provide
-    the molecular weights, InChI, ChEMBL, BiGG, DrugBank, FooDB,
-    ClassyFire and synonym fields, these are `None` (`()` for synonyms).
+    Args:
+        ids: VMH metabolite abbreviations (e.g. ``glc_D``); ``None`` for
+            all.
+        details: If ``False`` (default), a single SPARQL request returns
+            all metabolites with the fields available there: name,
+            formula, charge, InChIKey, SMILES, ChEBI, HMDB, KEGG, PubChem,
+            MetaNetX and human/microbe flags; the rest are ``None``. If
+            ``True``, each metabolite is fetched from ``getMetHandler``,
+            which adds ChEMBL, DrugBank, BindingDB, CAS, RxCUI, BiGG,
+            FooDB, InChI, weights, ClassyFire classes and synonyms. One
+            response contains all of these, so the time depends only on
+            the number of metabolites (~7,000 requests, ~70 hours without
+            an API key): use ``ids`` to fetch only those needed.
 
-    With `ids`, the metabolites are retrieved one by one from
-    `/getMetHandler`, with all the fields. This takes one request per
-    metabolite, mind the rate limit of 100 requests per hour.
-
-    Args
-        ids: VMH metabolite abbreviations, e.g. `glc_D`. Former
-            abbreviations resolve to the current metabolite.
-
-    Yields
-        Named tuples of metabolites, see `VmhMetabolite`. The ChEBI IDs are
-        CURIEs (`CHEBI:4167`), the HMDB IDs are in the 7 digit format.
+    Yields:
+        ``VmhMetabolite`` records.
     """
 
-    if ids is not None:
+    if not details:
 
-        for vmh_id in ids:
+        wanted = set(ids) if ids is not None else None
+        data = _sparql_properties('Metabolite', _MET_SPARQL)
 
-            data = _vmh_get('getMetHandler', id = vmh_id)
+        for abbr, d in data.items():
 
-            for rec in (data or {}).get('metData') or ():
+            if wanted is not None and abbr not in wanted:
 
-                yield _vmh_metabolite_from_record(rec)
+                continue
+
+            yield VmhMetabolite(
+                vmh_id = abbr,
+                name = _str(d.get('name')),
+                formula = _str(d.get('formula')),
+                charge = _int(d.get('charge')),
+                avg_mol_weight = None,
+                monoisotopic_weight = None,
+                inchikey = _str(d.get('inchikey')),
+                inchi = None,
+                smiles = _str(d.get('smiles')),
+                chebi = _str(d.get('chebi')),
+                hmdb = _str(d.get('hmdb')),
+                kegg = _str(d.get('kegg')),
+                pubchem = _str(d.get('pubchem')),
+                chembl = None,
+                metanetx = _str(d.get('metanetx')),
+                bigg = None,
+                drugbank = None,
+                bindingdb = None,
+                cas = None,
+                rxcui = None,
+                food_db = None,
+                classyfire_kingdom = None,
+                classyfire_superclass = None,
+                classyfire_class = None,
+                classyfire_subclass = None,
+                classyfire_level5 = None,
+                synonyms = (),
+                is_human = _bool(d.get('is_human')),
+                is_microbe = _bool(d.get('is_microbe')),
+            )
 
         return
 
-    table = _vmh_sparql_table('Metabolite', _METABOLITE_PROPERTIES)
+    ids = (
+        list(ids)
+        if ids is not None else
+        list(_sparql_properties('Metabolite', _MET_SPARQL))
+    )
+    _warn_crawl(len(ids), 'metabolites')
 
-    for rec in table.values():
+    for met_id in ids:
 
-        vmh_id = _one(rec.get('vmh_id'))
-
-        if not vmh_id:
-
-            continue
-
-        yield VmhMetabolite(
-            vmh_id = vmh_id,
-            name = _one(rec.get('name')),
-            formula = _one(rec.get('formula')),
-            charge = _int(_one(rec.get('charge'))),
-            inchikey = _one(rec.get('inchikey')),
-            smiles = _one(rec.get('smiles')),
-            chebi = _chebi(_one(rec.get('chebi'))),
-            hmdb = _hmdb(_one(rec.get('hmdb'))),
-            kegg = _one(rec.get('kegg')),
-            pubchem = _one(rec.get('pubchem')),
-            metanetx = _one(rec.get('metanetx')),
-            synonyms = (),
-            is_human = _bool(_one(rec.get('is_human'))),
-            is_microbe = _bool(_one(rec.get('is_microbe'))),
+        data = _get(
+            'getMetHandler',
+            {'id': met_id},
+            allow_404 = True,
         )
 
+        records = (data or {}).get('metData') or ()
 
-# ----------------------------------------------------------------------------
+        if not records:
+
+            _log(f'VMH: no record for metabolite `{met_id}`.')
+
+        for d in records:
+
+            yield _metabolite_from_handler(d)
+
+
+#
 # Reactions
-# ----------------------------------------------------------------------------
+#
 
-_REACTION_PROPERTIES = {
-    'vmh_id': 'vmh:abbreviation',
+_RXN_SPARQL = {
     'name': 'rdfs:label',
     'formula': 'vmh:formula',
-    'reversible': 'vmh:reversible',
     'subsystem': 'vmh:subsystem',
-    'ec_numbers': 'vmh:ecNumber',
+    'reversible': 'vmh:reversible',
+    'ec': 'vmh:ecNumber',
     'is_human': 'vmh:isHuman',
     'is_microbe': 'vmh:isMicrobe',
 }
 
 
-def _vmh_reaction_from_record(rec: dict) -> VmhReaction:
-    """
-    Reaction from a `/getRxnHandler` record.
-    """
+def _reactions_sparql() -> dict[str, dict]:
 
-    return VmhReaction(
-        vmh_id = _str(rec.get('abbreviation')),
-        name = _str(rec.get('description')),
-        formula = _str(rec.get('formula')),
-        reversible = _bool(rec.get('reversible')),
-        subsystem = _str(rec.get('subsystem')),
-        ec_numbers = _ec_numbers(rec.get('ecnumber')),
-        rhea = _split(rec.get('rhea')),
-        kegg = _str(rec.get('keggId')),
-        metanetx = _str(rec.get('metanetx')),
-        seed = _str(rec.get('seed')),
-        mass_balanced = _bool(rec.get('massbalance')),
-        is_human = _bool(rec.get('isHuman')),
-        is_microbe = _bool(rec.get('isMicrobe')),
-    )
-
-
-def _vmh_reaction_table(properties: dict) -> dict:
-    """
-    Reaction properties from the SPARQL endpoint, keyed by abbreviation.
-    """
-
-    table = _vmh_sparql_table('Reaction', properties)
-
-    return {
-        vmh_id: rec
-        for rec in table.values()
-        if (vmh_id := _one(rec.get('vmh_id')))
-    }
+    return _sparql_properties('Reaction', _RXN_SPARQL)
 
 
 def vmh_reactions(
-        ids: Optional[Iterable[str]] = None,
-    ) -> Generator[VmhReaction, None, None]:
+        ids: Iterable[str] | None = None,
+        details: bool = False,
+    ) -> Iterator[VmhReaction]:
     """
-    Reactions from VMH, human and microbial.
+    VMH reactions.
 
-    Without `ids`, all reactions (about 25,700) are retrieved from the
-    SPARQL endpoint. The endpoint does not provide the Rhea, KEGG,
-    MetaNetX and SEED cross references and the mass balance status, these
-    are `None` (`()` for Rhea).
+    Args:
+        ids: VMH reaction abbreviations (e.g. ``HEX1``); ``None`` for all.
+        details: If ``False`` (default), all reactions come from a single
+            SPARQL request: name, formula, reversibility, subsystem, EC
+            numbers and human/microbe flags; ``rhea``, ``kegg``,
+            ``metanetx``, ``seed`` and ``mass_balanced`` are ``None``. If
+            ``True``, each reaction is fetched from ``getRxnHandler`` to
+            fill these (one request per reaction: ~25k reactions, ~260
+            hours without an API key, so use it with ``ids``). The same
+            requests, once cached, serve
+            ``vmh_reaction_genes(details = True)``.
 
-    With `ids`, the reactions are retrieved one by one from
-    `/getRxnHandler`, with all the fields. This takes one request per
-    reaction, mind the rate limit of 100 requests per hour.
-
-    Args
-        ids: VMH reaction abbreviations, e.g. `HEX1`.
-
-    Yields
-        Named tuples of reactions, see `VmhReaction`. The EC numbers and
-        the Rhea IDs are tuples.
+    Yields:
+        ``VmhReaction`` records.
     """
 
-    if ids is not None:
+    if not details:
 
-        for vmh_id in ids:
+        wanted = set(ids) if ids is not None else None
 
-            data = _vmh_get('getRxnHandler', id = vmh_id)
+        for abbr, d in _reactions_sparql().items():
 
-            for rec in (data or {}).get('rxnData') or ():
+            if wanted is not None and abbr not in wanted:
 
-                yield _vmh_reaction_from_record(rec)
+                continue
+
+            yield VmhReaction(
+                vmh_id = abbr,
+                name = _str(d.get('name')),
+                formula = _str(d.get('formula')),
+                reversible = _bool(d.get('reversible')),
+                subsystem = _str(d.get('subsystem')),
+                ec_numbers = _ec_numbers(d.get('ec')),
+                rhea = None,
+                kegg = None,
+                metanetx = None,
+                seed = None,
+                mass_balanced = None,
+                is_human = _bool(d.get('is_human')),
+                is_microbe = _bool(d.get('is_microbe')),
+            )
 
         return
 
-    for vmh_id, rec in _vmh_reaction_table(_REACTION_PROPERTIES).items():
+    ids = list(ids) if ids is not None else list(_reactions_sparql())
+    _warn_crawl(len(ids), 'reactions')
 
-        yield VmhReaction(
-            vmh_id = vmh_id,
-            name = _one(rec.get('name')),
-            formula = _one(rec.get('formula')),
-            reversible = _bool(_one(rec.get('reversible'))),
-            subsystem = _one(rec.get('subsystem')),
-            ec_numbers = _ec_numbers(' '.join(rec.get('ec_numbers', ()))),
-            rhea = (),
-            is_human = _bool(_one(rec.get('is_human'))),
-            is_microbe = _bool(_one(rec.get('is_microbe'))),
+    for rxn_id in ids:
+
+        data = _get(
+            'getRxnHandler',
+            {'id': rxn_id},
+            allow_404 = True,
         )
 
+        records = (data or {}).get('rxnData') or ()
 
-def _parse_formula(
-        reaction: str,
+        if not records:
+
+            _log(f'VMH: no record for reaction `{rxn_id}`.')
+
+        for d in records:
+
+            yield VmhReaction(
+                vmh_id = d['abbreviation'],
+                name = _str(d.get('description')),
+                formula = _str(d.get('formula')),
+                reversible = _bool(d.get('reversible')),
+                subsystem = _str(d.get('subsystem')),
+                ec_numbers = _ec_numbers(d.get('ecnumber')),
+                rhea = _str(d.get('rhea')),
+                kegg = _str(d.get('keggId')),
+                metanetx = _str(d.get('metanetx')),
+                seed = _str(d.get('seed')),
+                mass_balanced = _bool(d.get('massbalance')),
+                is_human = _bool(d.get('isHuman')),
+                is_microbe = _bool(d.get('isMicrobe')),
+            )
+
+
+_REACTION_ARROW = re.compile(r'\s(<=>|->|<-|=>)\s')
+_REACTION_TERM = re.compile(
+    r'^(?:\(?(?P<coef>[0-9.]+(?:[eE][+-]?[0-9]+)?)\)?\s+)?'
+    r'(?P<met>[^\s\[]+)\[(?P<comp>[^\]]+)\]$'
+)
+
+
+def parse_formula(
         formula: str,
-    ) -> Generator[VmhReactionMetabolite, None, None]:
+    ) -> list[tuple[str, str, float, str]]:
     """
-    Participants of a reaction from its formula.
+    Parse a VMH reaction formula into participants.
 
-    The formulas are like `atp[c] + glc_D[c] -> adp[c] + g6p[c] + h[c]`,
-    the coefficients are optional (`2 h[c]`, `0.0030965 ala_L[c]`), the
-    arrow is `->` or `<=>`. One side is empty for the exchange and sink
-    reactions.
+    Example: ``'2 atp[c] + glc_D[c] -> adp[c] + g6p[c]'``.
+
+    Returns:
+        List of ``(metabolite, compartment, stoichiometry, role)`` tuples;
+        ``stoichiometry`` is the absolute coefficient, ``role`` is
+        ``'substrate'`` (left side) or ``'product'`` (right side). A
+        ``<-`` arrow swaps the sides.
     """
 
-    sides = _FORMULA_ARROW.split(formula.strip(), maxsplit = 1)
+    m = _REACTION_ARROW.search(f' {formula} ')
 
-    if len(sides) != 2:
+    if not m:
 
-        _log('Could not parse the formula of `%s`: `%s`' % (reaction, formula))
-        return
+        return []
 
-    for role, side in zip(('substrate', 'product'), sides):
+    padded = f' {formula} '
+    left, right = padded[:m.start()], padded[m.end():]
 
-        for item in side.split(' + '):
+    if m.group(1) == '<-':
 
-            item = item.strip()
+        left, right = right, left
 
-            if not item:
+    result = []
+
+    for side, role in ((left, 'substrate'), (right, 'product')):
+
+        for term in side.split(' + '):
+
+            term = term.strip()
+
+            if not term:
 
                 continue
 
-            match = _FORMULA_ITEM.match(item)
+            t = _REACTION_TERM.match(term)
 
-            if not match:
+            if not t:
 
-                _log(
-                    'Could not parse the item `%s` in the formula of `%s`.' % (
-                        item,
-                        reaction,
-                    )
-                )
+                _log(f'VMH: could not parse reaction term `{term}`.')
                 continue
+
+            result.append((
+                t.group('met'),
+                t.group('comp'),
+                float(t.group('coef') or 1),
+                role,
+            ))
+
+    return result
+
+
+def vmh_reaction_metabolites(
+        ids: Iterable[str] | None = None,
+    ) -> Iterator[VmhReactionMetabolite]:
+    """
+    Reaction participants (metabolite, compartment, coefficient, role).
+
+    Parsed from the reaction formulas returned by the same SPARQL request
+    as ``vmh_reactions`` (cached, so no extra request), covering all human
+    and microbial VMH reactions. This equals the ``metSubData`` /
+    ``metProdData`` lists of ``getRxnHandler`` without one request per
+    reaction.
+
+    Args:
+        ids: Restrict to these reaction abbreviations.
+
+    Yields:
+        ``VmhReactionMetabolite`` records.
+    """
+
+    wanted = set(ids) if ids is not None else None
+
+    for abbr, d in _reactions_sparql().items():
+
+        if wanted is not None and abbr not in wanted:
+
+            continue
+
+        for met, comp, coef, role in parse_formula(d.get('formula') or ''):
 
             yield VmhReactionMetabolite(
-                reaction = reaction,
-                metabolite = match.group('met'),
-                compartment = match.group('comp'),
-                stoichiometry = float(match.group('coeff') or 1),
+                reaction = abbr,
+                metabolite = met,
+                compartment = comp,
+                stoichiometry = coef,
                 role = role,
             )
 
 
-def vmh_reaction_metabolites(
-        ids: Optional[Iterable[str]] = None,
-    ) -> Generator[VmhReactionMetabolite, None, None]:
+_GPR_TOKEN = re.compile(r'[()]|\band\b|\bor\b', flags = re.IGNORECASE)
+
+
+def _gpr_genes(rule: str | None) -> list[str]:
+
+    if not rule:
+
+        return []
+
+    genes = _GPR_TOKEN.sub(' ', rule).split()
+
+    return list(dict.fromkeys(genes))
+
+
+def vmh_reaction_genes(
+        ids: Iterable[str] | None = None,
+        details: bool = False,
+    ) -> Iterator[VmhReactionGene]:
     """
-    Metabolites participating in VMH reactions, with stoichiometry.
+    Reaction-gene links with the gene-protein-reaction (GPR) rule.
 
-    The participants are parsed from the reaction formulas, which are
-    retrieved for all reactions in one SPARQL query. This is the same
-    information as the rows of the stoichiometric matrix
-    (`/getSmatrixHandler`), which can only be queried by reaction or
-    metabolite.
+    Args:
+        ids: Restrict to these reaction abbreviations.
+        details: If ``False`` (default), the links come from the Recon3.1
+            COBRA JSON (``getHumanReconstruction?type=recon_x``; a single
+            request), which covers the human reactions. Genes there are
+            HGNC symbols; ``entrez`` comes from the VMH gene table (two
+            more requests), which is not complete: it is ``None`` in
+            almost half of the records. If ``True``, ``getRxnHandler`` is
+            queried per reaction and gives all Entrez IDs (one request per
+            reaction; use with ``ids``).
 
-    Args
-        ids: VMH reaction abbreviations, if provided, only these
-            reactions are processed.
-
-    Yields
-        Named tuples of reaction participants, see
-        `VmhReactionMetabolite`. The `stoichiometry` is the absolute
-        value of the coefficient, the `role` (`substrate` or `product`)
-        gives its sign. The `compartment` is a code, see
-        `VMH_COMPARTMENTS`.
-    """
-
-    ids = None if ids is None else set(ids)
-
-    table = _vmh_reaction_table({
-        'vmh_id': 'vmh:abbreviation',
-        'formula': 'vmh:formula',
-    })
-
-    for vmh_id, rec in table.items():
-
-        if ids is not None and vmh_id not in ids:
-
-            continue
-
-        formula = _one(rec.get('formula'))
-
-        if formula:
-
-            yield from _parse_formula(vmh_id, formula)
-
-
-# ----------------------------------------------------------------------------
-# Genes
-# ----------------------------------------------------------------------------
-
-def _vmh_gene_entrez() -> dict:
-    """
-    HGNC symbols mapped to Entrez Gene IDs, from the VMH gene table.
+    Yields:
+        ``VmhReactionGene`` records, one per (reaction, gene).
     """
 
-    table = _vmh_sparql_table(
-        'Gene',
-        {'symbol': 'vmh:symbol', 'entrez': 'vmh:entrezId'},
-    )
+    wanted = set(ids) if ids is not None else None
 
-    return {
-        symbol: entrez
-        for rec in table.values()
-        if (symbol := _one(rec.get('symbol')))
-        and (entrez := _one(rec.get('entrez')))
-    }
+    if not details:
 
+        recon = _get(
+            'getHumanReconstruction',
+            {'type': 'recon_x'},
+        )
+        symbol_entrez = {
+            symbol: entrez
+            for entrez, symbol in _entrez_symbols().items()
+        }
 
-def _gpr_genes(rule: str) -> list:
-    """
-    Gene identifiers in a gene-protein-reaction rule, in order.
-    """
+        for rxn in recon.get('reactions', ()):
 
-    genes = []
+            if wanted is not None and rxn['id'] not in wanted:
 
-    for token in _GPR_TOKEN.split(rule):
+                continue
 
-        token = token.strip()
+            rule = _str(rxn.get('gene_reaction_rule'))
 
-        if token and token not in genes:
+            for gene in _gpr_genes(rule):
 
-            genes.append(token)
+                yield VmhReactionGene(
+                    reaction = rxn['id'],
+                    entrez = symbol_entrez.get(gene),
+                    gene_symbol = gene,
+                    gpr_rule = rule,
+                )
 
-    return genes
+        return
 
+    ids = list(ids) if ids is not None else list(_reactions_sparql())
+    _warn_crawl(len(ids), 'reactions')
 
-def vmh_reaction_genes() -> Generator[VmhReactionGene, None, None]:
-    """
-    Genes of the human reactions in VMH.
+    for rxn_id in ids:
 
-    The gene-protein-reaction (GPR) rules are taken from Recon3.1, the
-    current human reconstruction, retrieved in one request
-    (`/getHumanReconstruction?type=recon_x`). The rules use HGNC symbols,
-    these are mapped to Entrez Gene IDs by the VMH gene table. Microbial
-    reactions are not covered: the microbe genes are only available per
-    reconstruction and have PATRIC IDs.
+        data = _get(
+            'getRxnHandler',
+            {'id': rxn_id},
+            allow_404 = True,
+        ) or {}
+        gpr = data.get('gprData') or [{}]
+        rule = _str(gpr[0].get('gpr'))
+        abbr = data.get('finalRxnAbbr') or rxn_id
 
-    Yields
-        Named tuples, one for each gene of each reaction, see
-        `VmhReactionGene`. The `gpr_rule` is the whole rule of the
-        reaction, it tells if the gene products act as isozymes (`or`) or
-        as subunits of a complex (`and`). `entrez` is `None` if the symbol
-        is not in the VMH gene table.
-    """
-
-    data = _vmh_get('getHumanReconstruction', type = 'recon_x')
-
-    if data is None:
-
-        raise RuntimeError('Failed to retrieve Recon3.1 from VMH.')
-
-    entrez = _vmh_gene_entrez()
-
-    for reaction in data.get('reactions') or ():
-
-        rule = _str(reaction.get('gene_reaction_rule'))
-
-        if not rule:
-
-            continue
-
-        for symbol in _gpr_genes(rule):
+        for g in data.get('geneData') or ():
 
             yield VmhReactionGene(
-                reaction = reaction['id'],
-                entrez = entrez.get(symbol),
-                gene_symbol = symbol,
+                reaction = abbr,
+                entrez = _str(g.get('entrez_id')),
+                gene_symbol = _str(g.get('symbol')),
                 gpr_rule = rule,
             )
 
 
-# ----------------------------------------------------------------------------
-# Diseases
-# ----------------------------------------------------------------------------
+#
+# Biomarkers, genes, diseases
+#
 
-def _biomarker_direction(scores: Iterable[Optional[float]]) -> Optional[str]:
+def _direction(scores: Iterable[float | None]) -> str | None:
     """
-    Direction of change of a biomarker from its scores in the age bands.
+    Direction of change of a biomarker from the signs of its scores.
 
-    The scores are positive for increased and negative for decreased
-    levels (from -4 to 3, 0.5 and -0.5 for slight changes), 0 for normal
-    levels.
+    VMH does not document the scores. The meaning of the sign is inferred
+    from IEMbase (Lee et al. 2018, doi:10.1038/gim.2017.108, Table 1),
+    which gives the same five age bands with arrows: for the disease shown
+    there, up arrows are positive and down arrows are negative in VMH.
 
-    Returns
-        `increased` or `decreased` if all the non zero scores agree,
-        `variable` if they do not, `None` if all scores are 0 or missing.
+    Returns:
+        ``'increased'``, ``'decreased'``, ``'variable'`` if the sign
+        differs between the age bands, ``None`` if no score is above or
+        below zero. Zero is not evidence for a normal level: values given
+        as unknown in IEMbase are zero in VMH, too.
     """
 
     signs = {score > 0 for score in scores if score}
@@ -1009,7 +1080,7 @@ def _biomarker_direction(scores: Iterable[Optional[float]]) -> Optional[str]:
 
         return None
 
-    if len(signs) > 1:
+    if len(signs) == 2:
 
         return 'variable'
 
@@ -1017,303 +1088,442 @@ def _biomarker_direction(scores: Iterable[Optional[float]]) -> Optional[str]:
 
 
 def vmh_biomarkers(
-        disease: Optional[str] = None,
-        metabolite: Optional[str] = None,
-        biofluid: Optional[str] = None,
-    ) -> Generator[VmhBiomarker, None, None]:
+        disease: str | None = None,
+        metabolite: str | None = None,
+        biofluid: str | None = None,
+    ) -> Iterator[VmhBiomarker]:
     """
-    Biomarkers of inherited metabolic diseases (IEMs).
+    IEM biomarkers: inherited metabolic disease - metabolite links.
 
-    Each record links an IEM (and its gene) to a biomarker measured in a
-    biofluid, with its level in five age bands. Many biomarkers are not
-    metabolites (e.g. enzyme activities, routine tests), these have no
-    VMH metabolite (`metabolite` is `None`).
-
-    By default all biomarkers are retrieved (about 5,500 records, 6
+    Without filters the whole table is retrieved (~5,450 records, 6
     requests).
 
-    Args
-        disease: IEM code (e.g. `IEM0082`), OMIM ID, gene symbol or a
-            part of the disease name.
+    Args:
+        disease: IEM code, OMIM, gene symbol or disease-name substring.
         metabolite: VMH metabolite abbreviation or HMDB ID.
-        biofluid: Biofluid code, e.g. `P` (plasma), `U` (urine), `CSF`.
+        biofluid: Biofluid code (e.g. ``P``, ``U``, ``CSF``).
 
-    Yields
-        Named tuples of biomarkers, see `VmhBiomarker`. The age band
-        fields hold the scores of the biomarker level: positive for
-        increased, negative for decreased, 0 for normal (from -4 to 3);
-        `direction` summarises them, see `_biomarker_direction`.
+    Yields:
+        ``VmhBiomarker`` records. The ``age_*`` fields are the scores
+        given by the API (from -6 to 3, including 0.5 and -0.5);
+        ``direction`` is derived from their signs, see ``_direction``.
     """
 
-    params = {
-        key: val
-        for key, val in (
-            ('disease', disease),
-            ('metabolite', metabolite),
-            ('biofluid', biofluid),
-        )
-        if val
+    filters = {
+        'disease': disease,
+        'metabolite': metabolite,
+        'biofluid': biofluid,
     }
+    filters = {k: v for k, v in filters.items() if v}
 
-    # the handler requires a filter; `%` matches all diseases
-    params = params or {'disease': '%'}
+    # The handler requires a filter; ``%`` is a wildcard in ``disease``
+    # and matches every record.
+    filters = filters or {'disease': '%'}
 
-    for rec in _vmh_paginated('getBiomarkerHandler', **params):
+    for r in _paginate('getBiomarkerHandler', filters):
 
-        ages = tuple(_float(rec.get('age_%s' % age)) for age in _BIOMARKER_AGES)
+        ages = {
+            f'age_{band}': _float(r.get(f'age_{band}'))
+            for band in _AGE_BANDS
+        }
 
         yield VmhBiomarker(
-            iem_code = _str(rec.get('iem_code')),
-            disease_name = _str(rec.get('disease_name')),
-            omim = _omim(rec.get('omim')),
-            orphanet = _str(rec.get('orphacode')),
-            gene_symbol = _str(rec.get('gene_symbol')),
-            entrez = _str(rec.get('ncbi_gene')),
-            metabolite = _str(rec.get('vmh_met')),
-            hmdb = _hmdb(rec.get('hmdb_norm') or rec.get('hmdb')),
-            biomarker_name = _str(rec.get('biomarker_name')),
-            biofluid = _str(rec.get('biofluid')),
-            test_panel = _str(rec.get('test_panel')),
-            age_neonatal = ages[0],
-            age_infancy = ages[1],
-            age_childhood = ages[2],
-            age_adolescence = ages[3],
-            age_adulthood = ages[4],
-            direction = _biomarker_direction(ages),
-            treatable = (_str(rec.get('treatable')) or '').lower() or None,
+            iem_code = _str(r.get('iem_code')),
+            disease_name = _str(r.get('disease_name')),
+            # raw value from the API, an OMIM URL
+            omim = _str(r.get('omim')),
+            orpha = _str(r.get('orphacode')),
+            gene_symbol = _str(r.get('gene_symbol')),
+            entrez = _str(r.get('ncbi_gene')),
+            metabolite = _str(r.get('vmh_met')),
+            # raw value: old and new HMDB formats, sometimes more than one
+            # ID joined together or protein IDs (``HMDBP...``)
+            hmdb = _str(r.get('hmdb')),
+            biomarker_name = _str(r.get('biomarker_name')),
+            biofluid = _str(r.get('biofluid')),
+            test_panel = _str(r.get('test_panel')),
+            direction = _direction(ages.values()),
+            treatable = _str(r.get('treatable')),
+            **ages,
         )
 
 
-_DISEASE_PROPERTIES = {
+_DISEASE_SPARQL = {
     'abbr': 'vmh:abbreviation',
     'name': 'rdfs:label',
-    'type': 'vmh:diseaseType',
-    'omim_disease': 'vmh:omimDisease',
-    'omim_gene': 'vmh:omimGene',
-    'orphanet': 'vmh:orphanet',
     'iem_code': 'vmh:iemCode',
+    'omim_gene': 'vmh:omimGene',
+    'omim_disease': 'vmh:omimDisease',
+    'orphanet': 'vmh:orphanet',
     'mondo': 'vmh:mondo',
 }
 
 
-def vmh_gene_diseases(
-        iem_only: bool = False,
-    ) -> Generator[VmhGeneDisease, None, None]:
+def _omim_entrez() -> dict[str, list[str]]:
     """
-    Gene-disease associations from VMH.
+    OMIM gene number -> Entrez Gene IDs, from NCBI ``mim2gene_medgen``.
 
-    The disease table of VMH (about 17,700 diseases: the inherited
-    metabolic diseases (IEMs) curated by VMH and OMIM phenotypes) is
-    retrieved from the SPARQL endpoint. The genes are identified by their
-    OMIM gene IDs; the bulk sources of VMH do not give the Entrez IDs of
-    the disease genes, these and the gene symbols are added from the
-    biomarker table where it has the disease, which covers part of the
-    IEMs. The Entrez IDs of all IEM genes are available per gene, from
-    `/getGeneHandler`, which takes one request per gene.
-
-    Args
-        iem_only: Only the inherited metabolic diseases curated by VMH,
-            i.e. the ones with an IEM code.
-
-    Yields
-        Named tuples of gene-disease pairs, see `VmhGeneDisease`. Only the
-        diseases with an OMIM gene ID are included, one record for each
-        of their genes. `orphanet` is a tuple of Orphanet IDs.
+    Only the rows of type ``gene`` are used: a phenotype number does not
+    identify a gene.
     """
 
-    table = _vmh_sparql_table('Disease', _DISEASE_PROPERTIES)
+    c = curl.Curl(
+        _url('mim2gene'),
+        req_headers = _headers(),
+        silent = True,
+        large = False,
+    )
 
-    iem_genes = {
-        rec.iem_code: (rec.entrez, rec.gene_symbol)
-        for rec in vmh_biomarkers()
-        if rec.iem_code and rec.entrez
-    }
+    if not c.result:
 
-    for rec in table.values():
-
-        iem_code = _one(rec.get('iem_code'))
-
-        if iem_only and not iem_code:
-
-            continue
-
-        omim_genes = sorted({
-            omim
-            for value in rec.get('omim_gene', ())
-            for omim in re.findall(r'\d{6}', value)
-        })
-        entrez, symbol = iem_genes.get(iem_code, (None, None))
-
-        for omim_gene in omim_genes:
-
-            yield VmhGeneDisease(
-                entrez = entrez,
-                gene_symbol = symbol,
-                omim_gene = omim_gene,
-                iem_code = iem_code,
-                disease_abbr = _one(rec.get('abbr')),
-                disease_name = _one(rec.get('name')),
-                omim_disease = _omim(_one(rec.get('omim_disease'))),
-                orphanet = tuple(sorted({
-                    orpha
-                    for value in rec.get('orphanet', ())
-                    for orpha in re.findall(r'\d+', value)
-                })),
-                mondo = _one(rec.get('mondo')),
-                disease_type = _one(rec.get('type')),
-            )
-
-
-# ----------------------------------------------------------------------------
-# Microbes
-# ----------------------------------------------------------------------------
-
-_MICROBE_PROPERTIES = {
-    'organism': 'vmh:organism',
-    'ncbi_taxid': 'vmh:ncbiId',
-    'kingdom': 'vmh:kingdom',
-    'phylum': 'vmh:phylum',
-    'taxonomic_class': 'vmh:mclass',
-    'family': 'vmh:family',
-    'genus': 'vmh:genus',
-    'species': 'vmh:species',
-    'gram': 'vmh:gramStain',
-    'oxygen_status': 'vmh:oxygenStat',
-}
-
-
-def vmh_microbes() -> Generator[VmhMicrobe, None, None]:
-    """
-    Microbes from VMH, with their taxonomy.
-
-    Retrieved from the SPARQL endpoint, which serves 10,000 microbes: the
-    AGORA reconstructions and part of the other microbes (VMH lists more
-    than 250,000 in total, mostly metagenome assembled genomes, which are
-    only available page by page, 100 per request).
-
-    Yields
-        Named tuples of microbes, see `VmhMicrobe`. The microbes are
-        identified by their organism name, which is the reconstruction
-        name with spaces instead of underscores in most cases.
-    """
-
-    table = _vmh_sparql_table('Microbe', _MICROBE_PROPERTIES)
-
-    for rec in table.values():
-
-        organism = _one(rec.get('organism'))
-
-        if not organism:
-
-            continue
-
-        yield VmhMicrobe(
-            organism = organism,
-            ncbi_taxid = _int(_one(rec.get('ncbi_taxid'))),
-            kingdom = _one(rec.get('kingdom')),
-            phylum = _one(rec.get('phylum')),
-            taxonomic_class = _one(rec.get('taxonomic_class')),
-            family = _one(rec.get('family')),
-            genus = _one(rec.get('genus')),
-            species = _one(rec.get('species')),
-            gram = _one(rec.get('gram')),
-            oxygen_status = _one(rec.get('oxygen_status')),
+        raise RuntimeError(
+            f'Failed to retrieve mim2gene_medgen from NCBI (HTTP {c.status}).'
         )
 
+    result = collections.defaultdict(list)
 
-def _vmh_microbe_taxids() -> dict:
+    for line in c.result.splitlines():
+
+        if line.startswith('#'):
+
+            continue
+
+        mim, entrez, kind = (line.split('\t') + ['', '', ''])[:3]
+
+        if kind == 'gene' and entrez.isdigit() and entrez not in result[mim]:
+
+            result[mim].append(entrez)
+
+    return {mim: ids for mim, ids in result.items() if ids}
+
+
+def _entrez_symbols() -> dict[str, str]:
     """
-    Organism names mapped to NCBI Taxonomy IDs.
+    Entrez Gene ID -> gene symbol, from the VMH gene table (SPARQL).
+
+    Incomplete: the SPARQL graph has 30,000 of the ~44,000 VMH genes.
     """
 
-    table = _vmh_sparql_table(
-        'Microbe',
-        {'organism': 'vmh:organism', 'ncbi_taxid': 'vmh:ncbiId'},
+    table = _sparql_table(
+        'Gene',
+        {'symbol': 'vmh:symbol', 'entrez': 'vmh:entrezId'},
     )
 
     return {
-        organism: taxid
+        entrez: rec['symbol'][0]
         for rec in table.values()
-        if (organism := _one(rec.get('organism')))
-        and (taxid := _int(_one(rec.get('ncbi_taxid'))))
+        if rec.get('symbol')
+        for entrez in rec.get('entrez', ())
     }
+
+
+def _gene_diseases_bulk() -> Iterator[VmhGeneDisease]:
+
+    diseases = _sparql_table('Disease', _DISEASE_SPARQL)
+    omim_entrez = _omim_entrez()
+    symbols = _entrez_symbols()
+
+    for d in diseases.values():
+
+        single = {
+            field: '; '.join(d.get(field, ())) or None
+            for field in _DISEASE_SPARQL
+        }
+
+        for omim_gene in d.get('omim_gene', ()):
+
+            for entrez in omim_entrez.get(omim_gene, (None,)):
+
+                yield VmhGeneDisease(
+                    entrez = entrez,
+                    gene_symbol = symbols.get(entrez),
+                    omim_gene = omim_gene,
+                    iem_code = single['iem_code'],
+                    disease_abbr = single['abbr'],
+                    disease_name = single['name'],
+                    omim = single['omim_disease'],
+                    orphanet = single['orphanet'],
+                    mondo = single['mondo'],
+                    # not in the SPARQL disease table, only in
+                    # ``getGeneHandler`` (one request per gene)
+                    icd10 = None,
+                    inheritance = None,
+                )
+
+
+def vmh_gene_diseases(
+        genes: Iterable[str] | None = None,
+    ) -> Iterator[VmhGeneDisease]:
+    """
+    Gene - disease links.
+
+    Without ``genes``, all diseases of VMH which have a gene are retrieved
+    from the SPARQL endpoint (9 requests, ~9,080 records). VMH identifies
+    these genes only by their OMIM number; the Entrez ID is looked up in
+    NCBI's ``mim2gene_medgen`` and the symbol in the VMH gene table. ``icd10``
+    and ``inheritance`` are not available this way.
+
+    With ``genes``, the links are retrieved from ``getGeneHandler``
+    (``iemData``) with all fields, one request per gene.
+
+    Args:
+        genes: HGNC gene symbols (e.g. ``GCK``).
+
+    Yields:
+        ``VmhGeneDisease`` records. ``entrez`` and ``gene_symbol`` are
+        ``None`` if they can not be mapped. Without ``genes``, a third of
+        the symbols are missing, because the SPARQL gene table is not
+        complete; use ``entrez`` as the identifier.
+    """
+
+    if genes is None:
+
+        yield from _gene_diseases_bulk()
+
+        return
+
+    genes = list(genes)
+    _warn_crawl(len(genes), 'genes')
+
+    for symbol in genes:
+
+        data = _get(
+            'getGeneHandler',
+            {'id': symbol},
+            allow_404 = True,
+        ) or {}
+        gene = (data.get('geneData') or [{}])[0]
+
+        for d in data.get('iemData') or ():
+
+            yield VmhGeneDisease(
+                entrez = _str(d.get('gene_id') or gene.get('entrez_id')),
+                gene_symbol = _str(gene.get('symbol')) or symbol,
+                omim_gene = _str(d.get('omimGene')),
+                iem_code = _str(d.get('iemCode')),
+                disease_abbr = _str(d.get('diseaseAbbr')),
+                disease_name = _str(d.get('diseaseName')),
+                omim = _str(d.get('omimDisease')),
+                orphanet = _str(d.get('orphanet')),
+                mondo = _str(d.get('mondo')),
+                icd10 = _str(d.get('ICD-10')),
+                inheritance = _str(
+                    d.get('modeofInheritance') or d.get('inheritance')
+                ),
+            )
+
+
+#
+# Microbes
+#
+
+def vmh_microbes(
+        max_pages: int | None = None,
+    ) -> Iterator[VmhMicrobe]:
+    """
+    VMH microbes (``advancedSearch/microbe``).
+
+    Returns all ~254,000 entries (AGORA2 reconstructions and APOLLO
+    metagenome-assembled genomes), ~2,550 requests.
+
+    The API has no field telling which collection an entry belongs to.
+
+    Args:
+        max_pages: Stop after this many pages of 100 (for testing).
+
+    Yields:
+        ``VmhMicrobe`` records.
+    """
+
+    page = 1
+
+    while True:
+
+        data = _get(
+            'advancedSearch/microbe',
+            {
+                'colSort': 'microbe_id',
+                'sortOrder': 'asc',
+                'pageLength': 100,
+                'page': page,
+            },
+        )
+        rows = data.get('microbes') or []
+
+        for r in rows:
+
+            yield VmhMicrobe(
+                vmh_id = str(r.get('microbe_id')),
+                organism = r.get('organism') or '',
+                ncbi_taxid = _str(r.get('ncbiid')),
+                species = _str(r.get('species')),
+                genus = _str(r.get('genus')),
+                family = _str(r.get('family')),
+                phylum = _str(r.get('phylum')),
+                gram = _str(r.get('gram')),
+                oxygen_status = _str(r.get('oxygenstat')),
+                host = _str(r.get('host')),
+            )
+
+        total = data.get('totalRecords') or 0
+
+        if (
+            not rows or
+            page * 100 >= total or
+            (max_pages and page >= max_pages)
+        ):
+
+            break
+
+        page += 1
+
+
+def _microbe_key(name: str | None) -> str:
+    """
+    Microbe name reduced to lowercase letters and digits.
+
+    Reconstruction names (``Bacteroides_sp_2_1_22``) and organism names
+    (``Bacteroides sp 2 1 22``) differ only in their separators.
+    """
+
+    return re.sub(r'[^a-z0-9]', '', (name or '').lower())
+
+
+def _microbe_taxids() -> dict[str, str]:
+    """
+    Microbe name (see ``_microbe_key``) -> NCBI taxonomy ID.
+
+    One SPARQL request (~7,300 microbes have a taxid). Names with more
+    than one taxid are left out.
+    """
+
+    query = (
+        'SELECT DISTINCT ?org ?taxid WHERE { ?m a vmh:Microbe ; '
+        'vmh:organism ?org ; vmh:ncbiId ?taxid }'
+    )
+    taxids = collections.defaultdict(set)
+
+    for row in _sparql(query):
+
+        taxid = _str(row.get('taxid'))
+
+        if taxid:
+
+            taxids[_microbe_key(row['org'])].add(taxid)
+
+    return {key: ids.pop() for key, ids in taxids.items() if len(ids) == 1}
 
 
 def vmh_microbe_metabolites(
-        taxids: bool = True,
-    ) -> Generator[VmhMicrobeMetabolite, None, None]:
+        microbe: str | None = None,
+        with_taxid: bool = True,
+    ) -> Iterator[VmhMicrobeMetabolite]:
     """
-    Carbon sources and fermentation products of microbes.
+    Metabolites produced (fermentation) or consumed (carbon source) by
+    microbes (``getFermentationHandler``; ~11 requests for everything).
 
-    From the experimental evidence curated for the AGORA reconstructions
-    (`/getFermentationHandler`, about 10,000 records, 11 requests).
+    Args:
+        microbe: Reconstruction name, ``None`` for all microbes (e.g.
+            ``Lactobacillus_ruminis_ATCC_25644``).
+        with_taxid: Fill ``ncbi_taxid`` by matching the reconstruction
+            name with the VMH SPARQL microbe list (one extra request). If
+            ``False``, ``ncbi_taxid`` is ``None``.
 
-    Args
-        taxids: Look up the NCBI Taxonomy IDs of the microbes by their
-            organism names (2 more requests).
-
-    Yields
-        Named tuples, see `VmhMicrobeMetabolite`. `microbe` is the name of
-        the reconstruction (e.g. `Lactobacillus_ruminis_ATCC_25644`),
-        `relation` is `produces` for fermentation products and `consumes`
-        for carbon sources.
+    Yields:
+        ``VmhMicrobeMetabolite`` records.
     """
 
-    relations = {
-        'fermentation': 'produces',
-        'carbon sources': 'consumes',
-    }
+    taxids = _microbe_taxids() if with_taxid else {}
 
-    organism_taxids = _vmh_microbe_taxids() if taxids else {}
+    for sourcetype, relation in _FERMENTATION_RELATION.items():
 
-    # the handler requires a filter, `sourcetype` is a substring match,
-    # and `o` is in both source types
-    for rec in _vmh_paginated('getFermentationHandler', sourcetype = 'o'):
+        params = {'sourcetype': sourcetype}
 
-        sourcetype = (_str(rec.get('sourcetype')) or '').lower()
-        organism = _str(rec.get('organism'))
+        if microbe:
 
-        yield VmhMicrobeMetabolite(
-            microbe = _str(rec.get('microbe')),
-            organism = organism,
-            ncbi_taxid = organism_taxids.get(organism),
-            metabolite = _str(rec.get('metabolite')),
-            metabolite_name = _str(rec.get('metaboliteName')),
-            relation = relations.get(sourcetype, sourcetype or None),
-        )
+            params['microbe'] = microbe
+
+        for r in _paginate('getFermentationHandler', params):
+
+            # ``sourcetype`` is a substring filter: keep exact matches only
+            if r.get('sourcetype') != sourcetype:
+
+                continue
+
+            yield VmhMicrobeMetabolite(
+                microbe = r.get('microbe'),
+                organism = _str(r.get('organism')),
+                # The handler gives no taxid. Joined by ``microbe``, not
+                # by ``organism``: in ~8% of the rows the latter names a
+                # different strain than ``microbe``.
+                ncbi_taxid = taxids.get(_microbe_key(r.get('microbe'))),
+                metabolite = r.get('metabolite'),
+                metabolite_name = _str(r.get('metaboliteName')),
+                relation = relation,
+            )
+
+
+_PMID = re.compile(r'PMID:?\s*(\d+)', flags = re.IGNORECASE)
+
+
+def _pmids(reference: str | None) -> tuple[str, ...]:
+    """
+    PubMed IDs from a free-text reference, in order, without duplicates.
+    """
+
+    return tuple(dict.fromkeys(_PMID.findall(reference or '')))
 
 
 def vmh_body_locations(
-        body_locations: Optional[Iterable[str]] = None,
-    ) -> Generator[VmhBodyLocation, None, None]:
+        locations: Iterable[str] | None = None,
+        microbe: str | None = None,
+    ) -> Iterator[VmhBodyLocation]:
     """
-    Body locations where the microbes are found.
+    Body locations where microbes were found (``getBodyLocationHandler``).
 
-    Args
-        body_locations: Names of body locations, by default the ones in
-            `VMH_BODY_LOCATIONS` (all known as of 2026-12), one or more
-            requests each.
+    Args:
+        locations: Body location names; default: ``BODY_LOCATIONS``.
+        microbe: Query a single reconstruction instead of locations.
 
-    Yields
-        Named tuples, see `VmhBodyLocation`. `microbe` is the name of the
-        reconstruction, `evidence` is the comment of the curators (e.g.
-        `Species level`), `pmids` the PubMed IDs among the `references`.
+    Yields:
+        ``VmhBodyLocation`` records. ``evidence_level`` is the API's
+        ``comments`` field (taxonomic level of the evidence), ``pmids`` are
+        the PubMed IDs found in the reference text, ``reference`` is the
+        raw reference text from the API.
     """
 
-    for location in body_locations or VMH_BODY_LOCATIONS:
+    locations = BODY_LOCATIONS if locations is None else locations
 
-        for rec in _vmh_paginated(
-            'getBodyLocationHandler',
-            bodyLocation = location,
-        ):
+    queries = (
+        [{'microbe': microbe}]
+        if microbe else
+        [{'bodyLocation': loc} for loc in locations]
+    )
+    seen = set()
 
-            references = _str(rec.get('references'))
+    for q in queries:
+
+        for r in _paginate('getBodyLocationHandler', q):
+
+            if r.get('id') in seen:
+
+                continue
+
+            seen.add(r.get('id'))
+            reference = _str(r.get('references'))
 
             yield VmhBodyLocation(
-                microbe = _str(rec.get('microbe')),
-                organism = _str(rec.get('organism')),
-                body_location = _str(rec.get('bodyLocation')),
-                evidence = _str(rec.get('comments')),
-                pmids = tuple(_PMID.findall(references or '')),
-                references = references,
+                microbe = r.get('microbe'),
+                organism = _str(r.get('organism')),
+                body_location = r.get('bodyLocation'),
+                # The API has no evidence-level field; its ``comments``
+                # field holds the taxonomic level of the evidence:
+                # "Strain level", "Species level", "Genus level" or empty.
+                evidence_level = _str(r.get('comments')),
+                # The API has no PMID field; PMIDs are taken from the
+                # free-text ``references`` (e.g. "PMID: 20203603,
+                # PMID: 24861948"). References without PMIDs (e.g.
+                # "The Human Microbiome Project (HMP)") give ``()``.
+                pmids = _pmids(reference),
+                reference = reference,
             )
